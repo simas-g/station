@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# wt — a throwaway copy of any repo, so several agents can work at once.
+#
+#   wt new <branch>            create a worktree and wire it up to run
+#   wt new <branch> --up       ...then open its station (tmux) as well
+#   wt new <branch> --from <b> branch off <b> instead of the current HEAD
+#   wt ls                      this project's worktrees and their port offsets
+#   wt rm <slug>               remove one (the branch is kept)
+#   wt cd <slug>               print its path — cd "$(wt cd foo)"
+#
+# Why: two agents in one checkout overwrite each other's edits and fight over
+# git's index, and both cheerfully report success while doing it. A worktree is
+# a second directory on its own branch, sharing one .git.
+#
+# Run it from anywhere inside a repo — including from inside a worktree, in
+# which case it still measures everything from the main checkout.
+#
+# What it wires up, because a bare `git worktree add` gives you a repo that
+# doesn't run:
+#   * node_modules  — hard-linked from the main checkout (root and one level
+#     down). Hard links, not a symlink: a symlink breaks Turbopack outright.
+#     Costs a couple of seconds and no real disk.
+#   * .venv         — symlinked if present (its scripts hold absolute paths, so
+#     a copy would be wrong).
+#   * .env files    — symlinked, so rotating a secret once covers every copy.
+#   * .env.station  — records the port offset (10, 20, 30 …) and session name.
+#     `station` reads it and exports $STATION_PORT_OFFSET into every pane.
+#
+# Anything project-specific belongs in an optional `.station-init` script at the
+# repo root. wt runs it inside the new worktree with WT_PATH, WT_SLUG, WT_BRANCH,
+# WT_INDEX, STATION_PORT_OFFSET and MAIN_REPO set.
+
+set -euo pipefail
+
+die() { echo "wt: $*" >&2; exit 1; }
+usage() { sed -n '2,36p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+
+# ── Locate the MAIN checkout, even when we're inside a worktree ──────────────
+git rev-parse --git-dir >/dev/null 2>&1 || die "not inside a git repository"
+COMMON="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null \
+          || (cd "$(git rev-parse --show-toplevel)" && cd "$(git rev-parse --git-common-dir)" && pwd))"
+REPO="$(dirname "$COMMON")"
+NAME="$(basename "$REPO")"
+WT_ROOT="${WT_ROOT:-$REPO-worktrees}"
+MAX_WORKTREES=20
+
+slugify() { printf '%s' "$1" | tr '/' '-' | tr -cd 'A-Za-z0-9._-'; }
+sessionify() { printf '%s' "$1" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-\{2,\}/-/g; s/^-//; s/-$//'; }
+station_var() { grep -m1 "^$2=" "$1/.env.station" 2>/dev/null | cut -d= -f2 || true; }
+
+next_index() {
+  local used=() n d
+  for d in "$WT_ROOT"/*/; do
+    [ -d "$d" ] || continue
+    n="$(station_var "${d%/}" WT_INDEX)"
+    [ -n "$n" ] && used+=("$n")
+  done
+  for n in $(seq 1 "$MAX_WORKTREES"); do
+    if ! printf '%s\n' "${used[@]:-}" | grep -qx "$n"; then echo "$n"; return; fi
+  done
+  die "all $MAX_WORKTREES slots are in use — wt rm something"
+}
+
+# ── wt new ───────────────────────────────────────────────────────────────────
+cmd_new() {
+  local branch="" base="" up=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) base="${2:-}"; shift 2 ;;
+      --up|--tmux) up=1; shift ;;
+      -*) die "unknown flag '$1'" ;;
+      *) [ -z "$branch" ] && branch="$1" || die "unexpected argument '$1'"; shift ;;
+    esac
+  done
+  [ -n "$branch" ] || usage 2
+
+  local slug path idx offset session
+  slug="$(slugify "$branch")"
+  path="$WT_ROOT/$slug"
+  [ -e "$path" ] && die "$path already exists — wt rm $slug first"
+
+  mkdir -p "$WT_ROOT"
+  idx="$(next_index)"
+  offset=$((idx * 10))
+  session="$(sessionify "$NAME-$slug")"
+
+  if git -C "$REPO" show-ref --verify --quiet "refs/heads/$branch"; then
+    echo "→ worktree for existing branch '$branch'"
+    git -C "$REPO" worktree add "$path" "$branch"
+  else
+    echo "→ new branch '$branch'${base:+ from $base}"
+    git -C "$REPO" worktree add -b "$branch" "$path" ${base:+"$base"}
+  fi
+
+  # ── Make it actually runnable ──────────────────────────────────────────────
+  local d rel
+  for d in "$REPO" "$REPO"/*/; do
+    d="${d%/}"
+    rel="."; [ "$d" != "$REPO" ] && rel="$(basename "$d")"
+    [ -d "$path/$rel" ] || continue
+
+    if [ -d "$d/node_modules" ] && [ ! -e "$path/$rel/node_modules" ]; then
+      cp -al "$d/node_modules" "$path/$rel/node_modules"
+      echo "  cloned $rel/node_modules (hard links)"
+    fi
+    if [ -d "$d/.venv" ] && [ ! -e "$path/$rel/.venv" ]; then
+      ln -s "$d/.venv" "$path/$rel/.venv"
+      echo "  linked $rel/.venv"
+    fi
+    local e
+    for e in .env .env.development .env.development.local; do
+      if [ -f "$d/$e" ] && [ ! -e "$path/$rel/$e" ]; then
+        ln -s "$d/$e" "$path/$rel/$e"
+        echo "  linked $rel/$e"
+      fi
+    done
+  done
+
+  # Station config belongs to the project, not to a checkout — and it may not be
+  # committed yet, in which case the worktree wouldn't have it at all. Symlink
+  # whatever the main repo has; a committed copy is already there and is skipped.
+  local f
+  for f in .station .station-init; do
+    if [ -f "$REPO/$f" ] && [ ! -e "$path/$f" ]; then
+      ln -s "$REPO/$f" "$path/$f"
+      echo "  linked $f"
+    fi
+  done
+
+  # Matches the usual .env.* gitignore rule, so it stays out of git status.
+  cat > "$path/.env.station" <<EOF
+WT_INDEX=$idx
+WT_BRANCH=$branch
+PORT_OFFSET=$offset
+SESSION=$session
+MAIN_REPO=$REPO
+EOF
+
+  # ── Project-specific wiring, if the repo asks for any ─────────────────────
+  if [ -f "$REPO/.station-init" ]; then
+    echo "  running .station-init"
+    ( cd "$path" \
+      && WT_PATH="$path" WT_SLUG="$slug" WT_BRANCH="$branch" WT_INDEX="$idx" \
+         STATION_PORT_OFFSET="$offset" MAIN_REPO="$REPO" \
+         bash "$REPO/.station-init" ) || echo "  !! .station-init failed — worktree is still usable" >&2
+  fi
+
+  echo
+  echo "ready: $path"
+  echo "  port offset $offset   session '$session'"
+  if [ "$up" -eq 1 ]; then
+    ( cd "$path" && exec station )
+  else
+    echo
+    echo "  cd $path && station        # full environment"
+    echo "  cd $path && claude         # just an agent"
+  fi
+}
+
+# ── wt ls ────────────────────────────────────────────────────────────────────
+cmd_ls() {
+  echo "$NAME  ($REPO)"
+  echo
+  printf '%-26s %-26s %-7s %s\n' SLUG BRANCH OFFSET SESSION
+  printf '%-26s %-26s %-7s %s\n' '(main)' "$(git -C "$REPO" branch --show-current)" 0 \
+    "$(tmux has-session -t "$(sessionify "$NAME")" 2>/dev/null && echo 'up' || echo '-')"
+  local d slug s
+  for d in "$WT_ROOT"/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; slug="$(basename "$d")"
+    if [ -f "$d/.env.station" ]; then
+      s="$(station_var "$d" SESSION)"
+      printf '%-26s %-26s %-7s %s\n' "$slug" "$(station_var "$d" WT_BRANCH)" \
+        "$(station_var "$d" PORT_OFFSET)" \
+        "$(tmux has-session -t "$s" 2>/dev/null && echo 'up' || echo '-')"
+    else
+      printf '%-26s %-26s %-7s %s\n' "$slug" '(stale — wt rm it)' '-' '-'
+    fi
+  done
+}
+
+# ── wt rm ────────────────────────────────────────────────────────────────────
+cmd_rm() {
+  local slug="${1:-}" path reply dirty
+  [ -n "$slug" ] || usage 2
+  path="$WT_ROOT/$(slugify "$slug")"
+  [ -d "$path" ] || die "no worktree '$slug' (wt ls)"
+
+  echo "about to remove: $path"
+  if git -C "$path" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$path" status --short | head -20
+    dirty="$(git -C "$path" status --porcelain | wc -l)"
+    [ "$dirty" -gt 0 ] && echo "!! $dirty uncommitted change(s) will be DESTROYED"
+    echo "the branch '$(station_var "$path" WT_BRANCH)' is kept."
+  else
+    echo "!! not a registered worktree — leftover directory, deleted outright:"
+    find "$path" -mindepth 1 -maxdepth 2 | head -10
+  fi
+  read -r -p "proceed? (y/N) " reply
+  [ "$reply" = y ] || { echo "aborted"; exit 1; }
+
+  local s; s="$(station_var "$path" SESSION)"
+  [ -n "$s" ] && tmux kill-session -t "$s" 2>/dev/null || true
+  git -C "$REPO" worktree remove --force "$path" 2>/dev/null || true
+  # git leaves the directory if files appeared after it deregistered it —
+  # a dev server writing .next/, for instance.
+  [ -e "$path" ] && rm -rf "$path"
+  git -C "$REPO" worktree prune
+  rmdir "$WT_ROOT" 2>/dev/null || true
+  echo "removed $slug"
+}
+
+case "${1:-}" in
+  new)  shift; cmd_new "$@" ;;
+  ls|list) cmd_ls ;;
+  rm)   shift; cmd_rm "$@" ;;
+  cd)   [ -n "${2:-}" ] || usage 2; echo "$WT_ROOT/$(slugify "$2")" ;;
+  -h|--help|"") usage ;;
+  *) die "unknown command '$1' (try --help)" ;;
+esac

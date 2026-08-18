@@ -1,0 +1,17 @@
+# .station — put this at your repo root. One window per line:
+#
+#   name   dir   command...        ("-" means just open a shell there)
+#
+# Lines starting with # are ignored. `station` opens these AFTER its three
+# standard windows (agents, git, shell).
+#
+# $STATION_PORT_OFFSET is exported into every pane: 0 in the main checkout,
+# 10/20/30… in each worktree made by `wt`. Doing the arithmetic here means one
+# committed file serves every copy of the repo — the main checkout keeps the
+# ports you registered with outside services, and worktrees never collide.
+#
+# This example is a Next.js front end plus a NestJS API in one repo.
+
+front   front   npm run dev -- -p $((3000 + STATION_PORT_OFFSET))
+api     api     PORT=$((4000 + STATION_PORT_OFFSET)) CORS_ORIGIN=http://localhost:$((3000 + STATION_PORT_OFFSET)) npm run start:dev
+mobile  mobile  -

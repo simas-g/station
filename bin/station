@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# station — open any project's working environment in tmux, with one command.
+#
+#   station                 create or attach the session for the project you're in
+#   station --no-servers    same, but don't auto-run the service commands
+#   station plan            show what it detected, without creating anything
+#   station ls              every station session on this machine
+#   station kill            tear down this project's session
+#
+# The layout is the same in every project, so the muscle memory transfers:
+#
+#   1 agents   repo root, split in two — one agent per pane
+#   2 git      repo root
+#   3 shell    repo root
+#   4+ …       one window per service it found (or that .station declares)
+#
+# Services are found by reading package.json files at the repo root and one
+# level down. Scripts named dev/start:dev/develop/serve are started for you;
+# start/watch and `docker compose up` get a window with the command typed but
+# NOT run, so nothing heavy boots without you asking.
+#
+# To declare services explicitly instead, put a `.station` file at the repo
+# root — one window per line, `name  dir  command...`:
+#
+#   front  front  npm run dev -- -p $((3000 + STATION_PORT_OFFSET))
+#   api    api    PORT=$((4000 + STATION_PORT_OFFSET)) npm run start:dev
+#   notes  .      -
+#
+# A command of `-` just opens a shell there. $STATION_PORT_OFFSET is exported
+# into every pane: 0 in the main checkout, 10/20/30/… in a `wt` worktree, so
+# the same file works in every copy of the repo without collisions.
+
+set -euo pipefail
+
+# ── Where are we? ────────────────────────────────────────────────────────────
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+NAME="$(basename "$ROOT")"
+# tmux treats . and : as target separators, so they can't appear in a name.
+SESSION="$(printf '%s' "$NAME" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-\{2,\}/-/g; s/^-//; s/-$//')"
+OFFSET=0
+# A worktree made by `wt` leaves .env.station behind to say which ports it owns
+# and what to call its session (so two projects' worktrees can't collide).
+if [ -f "$ROOT/.env.station" ]; then
+  OFFSET="$(grep -m1 '^PORT_OFFSET=' "$ROOT/.env.station" | cut -d= -f2 || true)"
+  override="$(grep -m1 '^SESSION=' "$ROOT/.env.station" | cut -d= -f2 || true)"
+  [ -n "${override:-}" ] && SESSION="$override"
+fi
+OFFSET="${OFFSET:-0}"
+
+START_SERVERS=1
+MODE=up
+
+case "${1:-}" in
+  --no-servers) START_SERVERS=0 ;;
+  plan) MODE=plan ;;
+  ls|list) MODE=ls ;;
+  kill) MODE=kill ;;
+  -h|--help) sed -n '2,38p' "$0" | sed 's/^# \?//'; exit 0 ;;
+  "") ;;
+  *) echo "station: unknown argument '$1' (try --help)" >&2; exit 2 ;;
+esac
+
+# ── station ls ───────────────────────────────────────────────────────────────
+if [ "$MODE" = ls ]; then
+  if ! tmux ls >/dev/null 2>&1; then echo "no tmux sessions running"; exit 0; fi
+  tmux list-sessions -F '#{session_name}|#{session_windows}|#{?session_attached,attached,detached}' \
+  | while IFS='|' read -r s w a; do
+      mark=' '; [ "$s" = "$SESSION" ] && mark='*'
+      printf '%s %-24s %2s windows  %s\n' "$mark" "$s" "$w" "$a"
+    done
+  echo
+  echo "* = the project you're standing in ($ROOT)"
+  exit 0
+fi
+
+if [ "$MODE" = kill ]; then
+  tmux kill-session -t "$SESSION" 2>/dev/null && echo "killed '$SESSION'" \
+    || echo "no session '$SESSION' running"
+  exit 0
+fi
+
+# ── Find the services ────────────────────────────────────────────────────────
+# Each line: name<TAB>dir<TAB>autostart(1|0)<TAB>command
+services() {
+  if [ -f "$ROOT/.station" ]; then
+    # Explicit wins. Keep the command literal — the pane's shell expands it.
+    while read -r name dir cmd; do
+      case "${name:-}" in ''|\#*) continue ;; esac
+      [ -n "${dir:-}" ] || continue
+      if [ "${cmd:-}" = "-" ] || [ -z "${cmd:-}" ]; then
+        printf '%s\t%s\t0\t\n' "$name" "$dir"
+      else
+        printf '%s\t%s\t1\t%s\n' "$name" "$dir" "$cmd"
+      fi
+    done < "$ROOT/.station"
+    return
+  fi
+
+  local dir rel pkg script win
+  for dir in "$ROOT" "$ROOT"/*/; do
+    dir="${dir%/}"
+    pkg="$dir/package.json"
+    [ -f "$pkg" ] || continue
+    case "$dir" in *?node_modules*) continue ;; esac
+    rel="."; [ "$dir" != "$ROOT" ] && rel="$(basename "$dir")"
+
+    # A run-it-for-me dev server.
+    script="$(node -e '
+      const s=(require(process.argv[1]).scripts)||{};
+      for (const n of ["dev","start:dev","develop","serve"]) if (s[n]) { console.log(n); break; }
+    ' "$pkg" 2>/dev/null || true)"
+    if [ -n "$script" ]; then
+      win="$rel"; [ "$rel" = "." ] && win="$script"
+      printf '%s\t%s\t1\tnpm run %s\n' "$win" "$rel" "$script"
+      continue
+    fi
+
+    # Something runnable, but not without being asked.
+    script="$(node -e '
+      const s=(require(process.argv[1]).scripts)||{};
+      for (const n of ["start","watch"]) if (s[n]) { console.log(n); break; }
+    ' "$pkg" 2>/dev/null || true)"
+    if [ -n "$script" ]; then
+      win="$rel"; [ "$rel" = "." ] && win="$script"
+      printf '%s\t%s\t0\tnpm run %s\n' "$win" "$rel" "$script"
+    fi
+  done
+
+  for f in docker-compose.yml docker-compose.yaml compose.yml compose.yaml; do
+    if [ -f "$ROOT/$f" ]; then printf 'docker\t.\t0\tdocker compose up\n'; break; fi
+  done
+}
+
+SERVICES="$(services)"
+
+# ── station plan ─────────────────────────────────────────────────────────────
+if [ "$MODE" = plan ]; then
+  echo "project   $NAME  ($ROOT)"
+  echo "session   $SESSION"
+  echo "offset    $OFFSET"
+  echo "config    $([ -f "$ROOT/.station" ] && echo '.station (explicit)' || echo 'auto-detected')"
+  echo
+  printf '%-3s %-12s %-10s %s\n' '#' WINDOW DIR RUNS
+  printf '%-3s %-12s %-10s %s\n' 1 agents . '(two panes, empty)'
+  printf '%-3s %-12s %-10s %s\n' 2 git . '-'
+  printf '%-3s %-12s %-10s %s\n' 3 shell . '-'
+  i=3
+  while IFS=$'\t' read -r name dir auto cmd; do
+    [ -n "${name:-}" ] || continue
+    i=$((i + 1))
+    if [ -z "${cmd:-}" ]; then printf '%-3s %-12s %-10s %s\n' "$i" "$name" "$dir" '-'
+    elif [ "$auto" = 1 ]; then printf '%-3s %-12s %-10s %s\n' "$i" "$name" "$dir" "$cmd"
+    else printf '%-3s %-12s %-10s %s\n' "$i" "$name" "$dir" "$cmd  (typed, not run)"; fi
+  done <<< "$SERVICES"
+  exit 0
+fi
+
+# ── Attach if it's already up ────────────────────────────────────────────────
+attach() {
+  if [ -n "${TMUX:-}" ]; then tmux switch-client -t "$SESSION"
+  else tmux attach -t "$SESSION"; fi
+}
+
+if tmux has-session -t "$SESSION" 2>/dev/null; then
+  echo "'$SESSION' is already up — attaching"
+  attach
+  exit 0
+fi
+
+# ── Build it ─────────────────────────────────────────────────────────────────
+# Every pane learns the offset, so .station commands and anything you type by
+# hand agree about which ports this checkout owns.
+setup_pane() { tmux send-keys -t "$1" "export STATION_PORT_OFFSET=$OFFSET" C-m; }
+
+tmux new-session -d -s "$SESSION" -n agents -c "$ROOT"
+tmux split-window -h -t "$SESSION:agents" -c "$ROOT"
+tmux new-window -t "$SESSION" -n git   -c "$ROOT"
+tmux new-window -t "$SESSION" -n shell -c "$ROOT"
+setup_pane "$SESSION:agents.1"; setup_pane "$SESSION:agents.2"
+setup_pane "$SESSION:git"; setup_pane "$SESSION:shell"
+
+# Auto-detection reads scripts, not ports. In a worktree (offset non-zero) those
+# commands would bind whatever the main checkout is already serving on, and the
+# second one loses. Type them out instead of running them, and say why.
+BLIND=0
+if [ "$OFFSET" != 0 ] && [ ! -f "$ROOT/.station" ]; then BLIND=1; fi
+
+started=0; typed=0
+while IFS=$'\t' read -r name dir auto cmd; do
+  [ -n "${name:-}" ] || continue
+  wdir="$ROOT"; [ "$dir" != "." ] && wdir="$ROOT/$dir"
+  [ -d "$wdir" ] || { echo "station: skipping '$name' — no directory $wdir" >&2; continue; }
+  tmux new-window -t "$SESSION" -n "$name" -c "$wdir"
+  setup_pane "$SESSION:$name"
+  [ -n "${cmd:-}" ] || continue
+  if [ "$auto" = 1 ] && [ "$START_SERVERS" = 1 ] && [ "$BLIND" = 0 ]; then
+    tmux send-keys -t "$SESSION:$name" "$cmd" C-m; started=$((started + 1))
+  else
+    tmux send-keys -t "$SESSION:$name" "$cmd"; typed=$((typed + 1))   # no Enter
+  fi
+done <<< "$SERVICES"
+
+tmux select-window -t "$SESSION:agents"
+tmux select-pane -t "$SESSION:agents.1"
+
+echo "$SESSION — $started service(s) started, $typed waiting on Enter, offset $OFFSET"
+if [ "$BLIND" = 1 ]; then
+  echo "station: this worktree owns port offset $OFFSET, but $NAME has no .station file," >&2
+  echo "         so the detected commands would collide with the main checkout." >&2
+  echo "         Nothing was started. Add a .station to fix it for good." >&2
+fi
+attach
