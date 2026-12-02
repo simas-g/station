@@ -1,12 +1,15 @@
 # station
 
-Two small bash scripts over [tmux](https://github.com/tmux/tmux), for people who
-run several coding agents and several dev servers at the same time.
+Two small bash scripts over [tmux](https://github.com/tmux/tmux) for running
+several coding agents and dev servers at the same time, without them getting in
+each other's way.
 
-- **`station`** — one command opens the same working layout for whatever repo
-  you're standing in. Detached sessions survive closing your terminal.
-- **`wt`** — a git worktree that actually runs: dependencies, env files and its
-  own ports, wired up in about eight seconds.
+- **`station`** opens the same working layout for whatever repo you're standing
+  in. Detached sessions survive closing your terminal.
+- **`wt`** creates a git worktree that actually runs: dependencies, env files
+  and its own ports are wired up for you.
+
+Stack: bash, tmux, git.
 
 Nothing is installed system-wide. No daemon, no root, no dependencies beyond
 tmux, bash and git.
